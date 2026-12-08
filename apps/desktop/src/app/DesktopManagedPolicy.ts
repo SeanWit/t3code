@@ -7,8 +7,9 @@
 import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import {
   layerWindowsRegistry,
+  type LocalOnlyPolicy,
   ManagedPolicyFileError,
-  readManagedPolicy,
+  readLocalOnlyPolicy,
   WindowsRegistry,
 } from "@t3tools/shared/managedPolicyFile";
 import * as Context from "effect/Context";
@@ -20,14 +21,17 @@ import { ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
-type FoundPolicy = Effect.Success<ReturnType<typeof readManagedPolicy>>;
+type FoundLocalOnlyPolicy = LocalOnlyPolicy | undefined;
 const isManagedPolicyFileError = Schema.is(ManagedPolicyFileError);
 
 export class DesktopManagedPolicy extends Context.Service<
   DesktopManagedPolicy,
   {
-    /** The policy on this machine, undefined without one; fails when it cannot be used. */
-    readonly read: Effect.Effect<FoundPolicy, ManagedPolicyFileError>;
+    /**
+     * The effective local-only policy. Unset only when a test supplies none; fails when the
+     * installed policy cannot be used.
+     */
+    readonly read: Effect.Effect<FoundLocalOnlyPolicy, ManagedPolicyFileError>;
   }
 >()("@t3tools/desktop/app/DesktopManagedPolicy") {}
 
@@ -36,7 +40,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const { platform } = yield* DesktopEnvironment.DesktopEnvironment;
     const read = yield* Effect.cached(
-      readManagedPolicy(platform).pipe(
+      readLocalOnlyPolicy(platform).pipe(
         Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem),
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,

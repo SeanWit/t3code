@@ -1,6 +1,7 @@
 import {
   ManagedPolicyClient,
   ManagedPolicyDocument,
+  type ManagedPolicyLimits,
   SERVER_EXIT_CODE_MANAGED_POLICY,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -601,4 +602,78 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
     });
   }
   return platformPolicy ?? (file === undefined ? undefined : { source: filePath, document: file });
+});
+
+/** Clients this build can accept. `remote` is not one of them. */
+const LOCAL_ONLY_CLIENTS = ["desktop", "local-browser"] as const satisfies ReadonlyArray<
+  Exclude<ManagedPolicyClient, "remote">
+>;
+
+/** The policy this build applies when no administrator deployed one. */
+export const LOCAL_ONLY_POLICY_ORGANIZATION = "Local-only build";
+/** Shown as the source of the built-in local-only policy, not a deployed file. */
+export const LOCAL_ONLY_POLICY_SOURCE = "built-in local-only policy";
+
+type LocalClient = Exclude<ManagedPolicyClient, "remote">;
+
+/**
+ * The policy this build enforces, after the machine policy is loaded normally. Remote clients,
+ * Connect, webhook tasks, the preview tunnel, updates, and linked environments cannot be turned
+ * back on. Every other restriction and lock stays. Fails when no local client remains.
+ */
+export type LocalOnlyPolicy = {
+  readonly source: string;
+  readonly document: ManagedPolicyDocument;
+};
+
+export const tightenToLocalOnly = (
+  found: { readonly source: string; readonly document: ManagedPolicyDocument } | undefined,
+): LocalOnlyPolicy | ManagedPolicyFileError => {
+  const source = found?.source ?? LOCAL_ONLY_POLICY_SOURCE;
+  const installed = found?.document;
+  // An administrator's list can only get stricter. It never gains a client this file left out.
+  const requestedClients = installed?.limits?.clients;
+  const localClients: ReadonlyArray<LocalClient> =
+    requestedClients === undefined
+      ? LOCAL_ONLY_CLIENTS
+      : requestedClients.filter((client): client is LocalClient => client !== "remote");
+  const [firstClient, ...remainingClients] = localClients;
+  if (firstClient === undefined) {
+    return new ManagedPolicyFileError({
+      path: source,
+      reason: "it allows no client this local-only build can accept",
+    });
+  }
+  const limits: ManagedPolicyLimits = {
+    ...installed?.limits,
+    clients: [firstClient, ...remainingClients],
+    connect: false,
+    webhookTasks: false,
+    previewTunnel: false,
+    updates: { ...installed?.limits?.updates, mode: "off" },
+  };
+  return {
+    source,
+    document: {
+      schemaVersion: 1 as const,
+      organization: installed?.organization ?? LOCAL_ONLY_POLICY_ORGANIZATION,
+      ...(installed?.supportUrl === undefined ? {} : { supportUrl: installed.supportUrl }),
+      settings: {
+        ...installed?.settings,
+        linkedEnvironmentsEnabled: { value: false, locked: true },
+      },
+      limits,
+    },
+  };
+};
+
+/** Read the machine policy, then force the local-only restrictions of this build. */
+export const readLocalOnlyPolicy = Effect.fn("readLocalOnlyPolicy")(function* (
+  platform: NodeJS.Platform,
+  knownDrivers: ReadonlyArray<string> = [],
+) {
+  const found = yield* readManagedPolicy(platform, knownDrivers);
+  const tightened = tightenToLocalOnly(found);
+  if (Schema.is(ManagedPolicyFileError)(tightened)) return yield* tightened;
+  return tightened;
 });

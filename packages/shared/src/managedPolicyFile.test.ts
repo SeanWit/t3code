@@ -1,3 +1,4 @@
+import { type ManagedPolicyDocument, ProviderDriverKind } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,10 +11,15 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
 
 import {
+  LOCAL_ONLY_POLICY_ORGANIZATION,
+  LOCAL_ONLY_POLICY_SOURCE,
+  ManagedPolicyFileError,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
+  readLocalOnlyPolicy,
   readManagedPolicy,
   type RegistryKey,
+  tightenToLocalOnly,
   WINDOWS_POLICY_KEY,
   layerWindowsRegistry,
   WindowsRegistry,
@@ -354,5 +360,151 @@ describe("readManagedPolicy", () => {
         const parent = yield* registry.readMachineKey("SOFTWARE\\Microsoft\\Windows NT");
         assert.isTrue(parent?.subkeys.includes("CurrentVersion"));
       }).pipe(Effect.provide(layerWindowsRegistry(() => import("ffi-rs")))),
+  );
+});
+
+describe("tightenToLocalOnly", () => {
+  const isPolicyError = Schema.is(ManagedPolicyFileError);
+  const codex = Schema.decodeSync(ProviderDriverKind)("codex");
+  const installed = (
+    limits?: ManagedPolicyDocument["limits"],
+    settings?: ManagedPolicyDocument["settings"],
+  ): ManagedPolicyDocument => ({
+    schemaVersion: 1,
+    organization: "Example Corp",
+    supportUrl: "https://example.test/support",
+    settings: settings ?? { telemetryEnabled: { value: false, locked: false } },
+    ...(limits === undefined ? {} : { limits }),
+  });
+
+  it("defaults to local clients and cannot reopen remote access", () => {
+    const tightened = tightenToLocalOnly(undefined);
+    assert.isFalse(isPolicyError(tightened));
+    if (isPolicyError(tightened)) return;
+    assert.equal(tightened.source, LOCAL_ONLY_POLICY_SOURCE);
+    assert.equal(tightened.document.organization, LOCAL_ONLY_POLICY_ORGANIZATION);
+    assert.deepStrictEqual(tightened.document.limits?.clients, ["desktop", "local-browser"]);
+    assert.equal(tightened.document.limits?.connect, false);
+    assert.equal(tightened.document.limits?.webhookTasks, false);
+    assert.equal(tightened.document.limits?.previewTunnel, false);
+    assert.deepStrictEqual(tightened.document.limits?.updates, { mode: "off" });
+    assert.deepStrictEqual(tightened.document.settings?.linkedEnvironmentsEnabled, {
+      value: false,
+      locked: true,
+    });
+
+    const permissive = tightenToLocalOnly({
+      source: "/deployed/policy.json",
+      document: installed(
+        {
+          clients: ["remote", "desktop"],
+          connect: true,
+          webhookTasks: true,
+          previewTunnel: true,
+          updates: { mode: "auto" },
+        },
+        { linkedEnvironmentsEnabled: { value: true, locked: true } },
+      ),
+    });
+    assert.isFalse(isPolicyError(permissive));
+    if (isPolicyError(permissive)) return;
+    assert.equal(permissive.source, "/deployed/policy.json");
+    assert.equal(permissive.document.organization, "Example Corp");
+    assert.equal(permissive.document.supportUrl, "https://example.test/support");
+    assert.deepStrictEqual(permissive.document.limits?.clients, ["desktop"]);
+    assert.equal(permissive.document.limits?.connect, false);
+    assert.equal(permissive.document.limits?.webhookTasks, false);
+    assert.equal(permissive.document.limits?.previewTunnel, false);
+    assert.equal(permissive.document.limits?.updates?.mode, "off");
+    assert.deepStrictEqual(permissive.document.settings?.linkedEnvironmentsEnabled, {
+      value: false,
+      locked: true,
+    });
+  });
+
+  it("keeps an administrator's stricter clients and other locks", () => {
+    const tightened = tightenToLocalOnly({
+      source: "/deployed/policy.json",
+      document: installed(
+        {
+          clients: ["desktop"],
+          maxRuntimeMode: "approval-required",
+          telemetry: false,
+          browserCookieImport: false,
+          worktreeLayoutCommands: false,
+          providers: { allowedDrivers: [codex] },
+          updates: { mode: "auto", feedUrl: "https://updates.example.test", allowNightly: true },
+        },
+        { telemetryEnabled: { value: false, locked: false } },
+      ),
+    });
+    assert.isFalse(isPolicyError(tightened));
+    if (isPolicyError(tightened)) return;
+    assert.deepStrictEqual(tightened.document.limits?.clients, ["desktop"]);
+    assert.equal(tightened.document.limits?.maxRuntimeMode, "approval-required");
+    assert.equal(tightened.document.limits?.telemetry, false);
+    assert.equal(tightened.document.limits?.browserCookieImport, false);
+    assert.equal(tightened.document.limits?.worktreeLayoutCommands, false);
+    assert.deepStrictEqual(tightened.document.limits?.providers, { allowedDrivers: [codex] });
+    assert.deepStrictEqual(tightened.document.limits?.updates, {
+      mode: "off",
+      feedUrl: "https://updates.example.test",
+      allowNightly: true,
+    });
+    assert.deepStrictEqual(tightened.document.settings?.telemetryEnabled, {
+      value: false,
+      locked: false,
+    });
+    assert.deepStrictEqual(tightened.document.settings?.linkedEnvironmentsEnabled, {
+      value: false,
+      locked: true,
+    });
+  });
+
+  it("refuses a policy that leaves no local client", () => {
+    const tightened = tightenToLocalOnly({
+      source: "/deployed/policy.json",
+      document: installed({ clients: ["remote"] }),
+    });
+    assert.isTrue(isPolicyError(tightened));
+    if (!isPolicyError(tightened)) return;
+    assert.equal(tightened.path, "/deployed/policy.json");
+    assert.include(tightened.reason, "no client this local-only build can accept");
+  });
+
+  it.effect(
+    "reads the installed policy without changing it, then tightens the effective policy",
+    () =>
+      Effect.gen(function* () {
+        const file = managedPolicyPath("linux");
+        const remoteOnly = JSON.stringify(installed({ clients: ["remote"], connect: true }));
+        const mixed = JSON.stringify(
+          installed({ clients: ["remote", "local-browser"], connect: true }),
+        );
+        const provide = (files: Readonly<Record<string, string>>) =>
+          Effect.provide(machine(files, {}, {}));
+
+        const raw = yield* readManagedPolicy("linux").pipe(provide({ [file]: mixed }));
+        assert.deepStrictEqual(raw?.document.limits?.clients, ["remote", "local-browser"]);
+        assert.equal(raw?.document.limits?.connect, true);
+
+        const absent = yield* readLocalOnlyPolicy("linux").pipe(provide({}));
+        assert.equal(absent.source, LOCAL_ONLY_POLICY_SOURCE);
+        assert.equal(absent.document.organization, LOCAL_ONLY_POLICY_ORGANIZATION);
+        assert.deepStrictEqual(absent.document.limits?.clients, ["desktop", "local-browser"]);
+
+        const tightened = yield* readLocalOnlyPolicy("linux").pipe(provide({ [file]: mixed }));
+        assert.equal(tightened.source, file);
+        assert.equal(tightened.document.organization, "Example Corp");
+        assert.deepStrictEqual(tightened.document.limits?.clients, ["local-browser"]);
+        assert.equal(tightened.document.limits?.connect, false);
+
+        const refused = yield* readLocalOnlyPolicy("linux").pipe(
+          Effect.flip,
+          provide({ [file]: remoteOnly }),
+        );
+        assert.equal(refused.path, file);
+        assert.include(refused.reason, "no client this local-only build can accept");
+      }),
   );
 });

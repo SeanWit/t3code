@@ -38,6 +38,18 @@ const makeEnvironment = (
 ) => DesktopEnvironment.DesktopEnvironment.pipe(Effect.provide(layerEnvironment(overrides, env)));
 
 describe("DesktopEnvironment", () => {
+  it.effect("separates the local-only Mac build from the official app's data", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment({ isPackaged: true });
+      assert.equal(environment.displayName, "T3 Local Only");
+      assert.equal(environment.stateDir, "/Users/alice/.t3-local-only/userdata");
+      assert.equal(
+        environment.appDataDirectory,
+        "/Users/alice/Library/Application Support/T3 Local Only",
+      );
+    }),
+  );
+
   it.effect("uses the packaged Windows server sidecar as the backend root", () =>
     Effect.gen(function* () {
       const environment = yield* makeEnvironment({

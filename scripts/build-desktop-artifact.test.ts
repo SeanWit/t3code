@@ -313,11 +313,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       }),
   );
 
-  it.effect("omits update feeds for pull request preview builds", () =>
+  it.effect("ships the local-only Mac app without an update feed or pairing URL handler", () =>
     Effect.gen(function* () {
       const preview = yield* createBuildConfig(
-        "mac",
-        "dmg",
+        "win",
+        "nsis",
         "0.0.33-pr.8182.1",
         false,
         false,
@@ -325,8 +325,8 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         undefined,
       );
       const release = yield* createBuildConfig(
-        "mac",
-        "dmg",
+        "win",
+        "nsis",
         "0.0.33",
         false,
         false,
@@ -346,6 +346,19 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
       assert.isNull(preview.publish);
       assert.isNull(previewChannel.publish);
+      const localOnly = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.0.33",
+        false,
+        true,
+        undefined,
+        undefined,
+      );
+      assert.isNull(localOnly.publish);
+      assert.equal(localOnly.appId, "io.github.seanwit.t3localonly");
+      assert.equal(localOnly.productName, "T3 Local Only");
+      assert.notInclude(JSON.stringify(localOnly.mac), '"t3code"');
       assert.deepStrictEqual(release.publish, [
         {
           provider: "github",
@@ -895,7 +908,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     });
 
     assert.deepStrictEqual(configuration, {
-      appId: "com.t3tools.t3code",
+      appId: "io.github.seanwit.t3localonly",
       teamId: "ABC1234567",
       rpDomains: ["example.clerk.accounts.dev"],
       provisioningProfilePath: "/tmp/t3code.provisionprofile",
@@ -918,7 +931,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       "clerk.example.com",
       "example.clerk.accounts.dev",
     ]);
-    assert.include(entitlements, "<string>ABC1234567.com.t3tools.t3code</string>");
+    assert.include(entitlements, "<string>ABC1234567.io.github.seanwit.t3localonly</string>");
     assert.include(entitlements, "<string>webcredentials:clerk.example.com</string>");
     assert.include(entitlements, "<string>webcredentials:example.clerk.accounts.dev</string>");
     assert.include(entitlements, "<key>com.apple.security.cs.allow-jit</key>");
